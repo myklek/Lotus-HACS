@@ -16,6 +16,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
 
 from .client import (
     LotusGameStream,
@@ -31,6 +32,7 @@ from .const import (
     DOMAIN,
     EVENT_GAME_RECORDED,
     EVENT_GAME_WON,
+    EVENT_HIGH_ROLL,
     EVENT_LIFE_CHANGED,
     EVENT_NEW_GAME,
     EVENT_PLAYER_ELIMINATED,
@@ -47,7 +49,14 @@ from .const import (
     STATUS_NOT_FOUND,
     WATCH_URL,
 )
-from .gamelog import GameLog, read_records, summarize, write_record
+from .gamelog import (
+    GameLog,
+    is_reset,
+    read_records,
+    summarize,
+    winner_ids,
+    write_record,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +72,7 @@ class Player:
     alive: bool
     color: str | None
     image: str | None
+    partner_image: str | None
     commander: str | None
     counters: dict[str, Any]
     commander_damage: dict[str, int]
@@ -71,6 +81,8 @@ class Player:
     is_winner: bool
     is_monarch: bool
     has_initiative: bool
+    dungeon_room: str | None
+    dungeons_completed: int | None
 
     @property
     def poison(self) -> int:
@@ -98,10 +110,13 @@ class Player:
             "rgb_color": list(self.rgb_color) if self.rgb_color else None,
             "commander": self.commander,
             "image": self.image,
+            "partner_image": self.partner_image,
             "is_turn": self.is_turn,
             "is_winner": self.is_winner,
             "monarch": self.is_monarch,
             "initiative": self.has_initiative,
+            "dungeon_room": self.dungeon_room,
+            "dungeons_completed": self.dungeons_completed,
             "poison": self.poison,
             "commander_damage": self.commander_damage,
             "commander_damage_max": self.commander_damage_max,
@@ -140,8 +155,74 @@ class LotusData:
         return next((p for p in self.players if p.is_turn), None)
 
     @property
-    def winner(self) -> Player | None:
-        return next((p for p in self.players if p.is_winner), None)
+    def winners(self) -> list[Player]:
+        """Everyone who won, several in team games, in the order Lotus lists them."""
+        return [
+            p for pid in winner_ids(self.game) for p in self.players if p.id == pid
+        ]
+
+    @property
+    def high_roll(self) -> dict[str, Any] | None:
+        """The roll for who goes first, with player names."""
+        return parse_high_roll(self.game, self.players)
+
+    @property
+    def turn_clock(self) -> dict[str, Any]:
+        """When the turn started and, with a turn or chess clock on, the time left."""
+        turn = self.turn or {}
+        clock = turn.get("clock") if isinstance(turn.get("clock"), dict) else {}
+        left = clock.get("left") if isinstance(clock.get("left"), dict) else {}
+        left = {pid: ms for pid, ms in left.items() if _is_number(ms)}
+        paused = bool(clock.get("paused"))
+        at, active = clock.get("at"), turn.get("player")
+        running = _is_number(at) and at and not paused and active in left
+        return {
+            "started_at": _iso(turn.get("startedAt")),
+            "clock_mode": clock.get("mode"),
+            "clock_paused": paused if clock else None,
+            # `left` is the time left at `at`; it only runs for the active player.
+            "clock_ends_at": _iso(at + left[active]) if running else None,
+            "clock_left": [
+                {
+                    "slot": p.slot,
+                    "name": p.name,
+                    "seconds": round(left[p.id] / 1000),
+                }
+                for p in self.players
+                if p.id in left
+            ],
+        }
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _iso(ms: Any) -> str | None:
+    if not _is_number(ms) or ms <= 0:
+        return None
+    try:
+        return dt_util.utc_from_timestamp(ms / 1000).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def parse_high_roll(
+    game: dict[str, Any] | None, players: list[Player]
+) -> dict[str, Any] | None:
+    roll = (game or {}).get("highRoll")
+    if not isinstance(roll, dict) or not isinstance(roll.get("rolls"), dict):
+        return None
+    winner = next((p for p in players if p.id == roll.get("winner")), None)
+    return {
+        "rolls": [
+            {"slot": p.slot, "name": p.name, "roll": roll["rolls"][p.id]}
+            for p in players
+            if p.id in roll["rolls"]
+        ],
+        "winner": winner.name if winner else None,
+        "winner_slot": winner.slot if winner else None,
+    }
 
 
 def _ordered_players(game: dict[str, Any]) -> list[dict[str, Any]]:
@@ -180,6 +261,7 @@ def parse_players(
     raw = _ordered_players(game)
     names = {p.get("id"): str(p.get("nick") or p.get("id")) for p in raw}
     turn = game.get("turn") if isinstance(game.get("turn"), dict) else {}
+    winners = winner_ids(game)
     result = []
     for slot, p in enumerate(raw, start=1):
         cmd: dict[str, int] = {}
@@ -189,10 +271,15 @@ def parse_players(
                 continue
             parts = dmg if isinstance(dmg, list) else [dmg]
             values = [_to_int(v) for v in parts[:2]]
-            cmd[names[source]] = sum(values)
+            cmd[names[source]] = cmd.get(names[source], 0) + sum(values)
             cmd_max = max([cmd_max, *values])
         life = p.get("life")
         image = p.get("image") if isinstance(p.get("image"), str) else None
+        image2 = p.get("image2") if isinstance(p.get("image2"), str) else None
+        cards = [
+            (commanders or {}).get(card_id_from_image(i) or "") for i in (image, image2)
+        ]
+        dungeon = p.get("dungeon") if isinstance(p.get("dungeon"), dict) else {}
         result.append(
             Player(
                 slot=slot,
@@ -202,14 +289,17 @@ def parse_players(
                 alive=p.get("alive", True) is not False,
                 color=p.get("color") if isinstance(p.get("color"), str) else None,
                 image=image,
-                commander=(commanders or {}).get(card_id_from_image(image) or ""),
+                partner_image=image2,
+                commander=" + ".join(dict.fromkeys(c for c in cards if c)) or None,
                 counters=dict(p.get("counters") or {}),
                 commander_damage=cmd,
                 commander_damage_max=cmd_max,
                 is_turn=turn.get("player") == p.get("id"),
-                is_winner=game.get("winner") == p.get("id"),
+                is_winner=p.get("id") in winners,
                 is_monarch=game.get("monarch") == p.get("id"),
                 has_initiative=game.get("initiative") == p.get("id"),
+                dungeon_room=str(dungeon["room"]) if dungeon.get("room") else None,
+                dungeons_completed=_to_int(dungeon.get("done")) or None,
             )
         )
     return result
@@ -336,6 +426,10 @@ class LotusCoordinator(DataUpdateCoordinator[LotusData]):
                 game = None
             if isinstance(game, dict) and game.get("players"):
                 previous = data.game
+                if previous and not game.get("layout") and previous.get("layout"):
+                    # Lotus leaves the layout out for a moment on a restart, which
+                    # would make players swap slots.
+                    game["layout"] = previous["layout"]
                 data.game = game
                 old_players = data.players
                 data.players = parse_players(game, self._commanders)
@@ -354,18 +448,22 @@ class LotusCoordinator(DataUpdateCoordinator[LotusData]):
     ) -> None:
         """Feed the game log and save the game once it has a winner."""
         log = self._log
-        if log is None or log.game_no != game.get("gameNo"):
+        if (
+            log is None
+            or log.game_no != game.get("gameNo")
+            or is_reset(prev, game)
+        ):
             # A game dropped after someone was knocked out is kept, without a winner.
-            if log and prev and not log.winner and log.eliminated:
+            if log and prev and not log.winners and log.eliminated:
                 self._save_game(log, prev, old_players)
             self._log = GameLog(self.data.code, game)
             return
         log.update(prev, game)
-        winner = game.get("winner")
-        if winner != log.winner:
-            log.winner = winner
-            if winner:
-                self._save_game(log, game, self.data.players)
+        winners = winner_ids(game)
+        if winners != log.winners:
+            # A win that is taken back is saved again, now as unfinished.
+            log.winners = winners
+            self._save_game(log, game, self.data.players)
 
     @callback
     def _save_game(
@@ -393,8 +491,8 @@ class LotusCoordinator(DataUpdateCoordinator[LotusData]):
     @callback
     def _resolve_commanders(self) -> None:
         """Look up the names of commanders seen for the first time."""
-        for player in self.data.players:
-            card_id = card_id_from_image(player.image)
+        images = [i for p in self.data.players for i in (p.image, p.partner_image)]
+        for card_id in map(card_id_from_image, images):
             if (
                 not card_id
                 or card_id in self._commanders
@@ -459,8 +557,23 @@ class LotusCoordinator(DataUpdateCoordinator[LotusData]):
             return
         bus = self.hass.bus
         base = {"code": self.data.code}
+        # The roll for the first turn can arrive together with a new game.
+        roll, old_roll = game.get("highRoll"), prev.get("highRoll")
+        result = parse_high_roll(game, players)
+        if (
+            result
+            and result["winner"]
+            and (
+                not isinstance(old_roll, dict)
+                or (roll.get("at"), roll.get("winner"))
+                != (old_roll.get("at"), old_roll.get("winner"))
+            )
+        ):
+            bus.async_fire(EVENT_HIGH_ROLL, {**base, **result})
         if prev.get("gameNo") != game.get("gameNo"):
             bus.async_fire(EVENT_NEW_GAME, {**base, "game_no": game.get("gameNo")})
+            return
+        if is_reset(prev, game):
             return
         old_by_id = {p.id: p for p in old_players}
         for p in players:

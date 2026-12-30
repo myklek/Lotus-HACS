@@ -21,6 +21,7 @@ from custom_components.lotus_mtg.const import DOMAIN
 from custom_components.lotus_mtg.coordinator import parse_players
 from custom_components.lotus_mtg.gamelog import (
     GameLog,
+    is_reset,
     read_records,
     summarize,
     write_record,
@@ -387,6 +388,263 @@ async def test_winner_commander(hass, fake, saved_games):
     assert top.state == "Jarad, Golgari Lich Lord"
     assert top.attributes["commanders"][0]["player"] == "Mykolas"
     assert hass.states.get("sensor.lotus_mtg_top_attacker").state == "unknown"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+PARTNER_ID = "11111111-2222-3333-4444-555555555555"
+PARTNER_IMAGE = f"https://cards.scryfall.io/art_crop/front/1/1/{PARTNER_ID}.jpg"
+
+
+def test_team_win_record():
+    ids = ["a", "b", "c", "d"]
+
+    def game(life, dead=(), **extra):
+        return {
+            "gameNo": 1,
+            "startingLife": 40,
+            "clock": {"start": 1_000_000},
+            "sentAt": 1_010_000,
+            "players": [
+                {"id": i, "life": life, "alive": i not in dead} for i in ids
+            ],
+            **extra,
+        }
+
+    # b was knocked out, but the team still won
+    before, after = game(40), game(40, dead="bcd", winner="a", winners=["a", "b"])
+    log = GameLog("AZA98", before)
+    log.update(before, after)
+    record = log.record(after, parse_players(after))
+    assert (record["winner"], record["winners"]) == ("a", ["a", "b"])
+    places = {p["name"]: p["place"] for p in record["players"]}
+    assert places["a"] == places["b"] == 1
+    assert min(places["c"], places["d"]) > 1
+
+    # saved by 0.2.0
+    old = {k: v for k, v in record.items() if k not in ("winners", "winner_slots")}
+    wins = {p["player"]: p["wins"] for p in summarize([record, old])["players"]}
+    assert wins == {"a": 2, "b": 1, "c": 0, "d": 0}
+
+
+def test_pauses_and_death_on_own_turn():
+    def game(life, start, sent, turn, **clock):
+        return {
+            "gameNo": 1,
+            "startingLife": 40,
+            "clock": {"start": start, **clock},
+            "sentAt": sent,
+            "turn": {"player": turn, "number": 4},
+            "players": [
+                {"id": "a", "nick": "Sam", "life": life, "alive": life > 0},
+                {"id": "b", "nick": "Sam", "life": 40, "alive": True},
+            ],
+        }
+
+    states = [
+        game(40, 1_000_000, 1_000_100, "a"),
+        # 20 s of pausing moved the start; the turn passes on as the player dies
+        {**game(0, 1_020_000, 1_060_000, "b"), "winner": "b"},
+    ]
+    log = GameLog("AZA98", states[0])
+    log.update(*states)
+    record = log.record(states[1], parse_players(states[1]))
+    assert record["duration_s"] == 40
+    assert record["players"][0]["eliminated_by"] is None
+    assert record["hits"][0]["from"] is None
+    # both are called Sam, only one of them won
+    assert summarize([record])["players"] == [
+        {"player": "Sam", "games": 2, "wins": 1, "win_rate": 50.0}
+    ]
+
+
+def _four(dead="", life=40, start=1_000_000, sent=1_100_000, **extra):
+    return {
+        "gameNo": 1,
+        "startingLife": 40,
+        "clock": {"start": start},
+        "sentAt": sent,
+        "players": [
+            {"id": i, "life": 0 if i in dead else life, "alive": i not in dead}
+            for i in "abcd"
+        ],
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    ("deaths", "winners", "places"),
+    [
+        # a knocked out teammate of the winner does not take up a place
+        (["", "b", "bc", "bcd"], ["a", "b"], [1, 1, 4, 3]),
+        # b was out before we joined
+        (["b", "bc", "bcd"], ["a"], [1, None, 3, 2]),
+    ],
+)
+def test_places(deaths, winners, places):
+    states = [_four(d, sent=1_100_000 + i) for i, d in enumerate(deaths)]
+    states[-1] |= {"winner": "a", "winners": winners}
+    log = GameLog("AZA98", states[0])
+    for prev, new in zip(states, states[1:]):
+        log.update(prev, new)
+    record = log.record(states[-1], parse_players(states[-1]))
+    assert [p["place"] for p in record["players"]] == places
+
+
+def test_is_reset():
+    fresh = _four(start=1_100_000, sent=1_100_300)
+    assert is_reset(_four("b"), fresh)
+    assert is_reset(_four(winner="a"), fresh)
+    assert not is_reset(_four("b"), {**fresh, "gameNo": 2})
+    assert not is_reset(_four("b"), _four())  # knockout taken back
+    # taken back while resuming from a pause, which moves the start as well
+    assert not is_reset(_four(life=39), _four(start=1_020_000))
+
+
+async def test_win_taken_back(hass, fake, saved_games):
+    entry = MockConfigEntry(domain=DOMAIN, data={"code": "AZA98"}, unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await settle(hass)
+    clock = {"start": 1_000}
+    for data in (
+        state([P1, P2], clock=clock),
+        state([P1, {**P2, "life": 0, "alive": False}], clock=clock, winner="a"),
+        state([P1, P2], clock=clock),
+    ):
+        await fake.send(
+            "put", {"path": "/", "data": {"meta": {"status": "live"}, "state": data}}
+        )
+        await settle(hass)
+    assert [g["winner"] for g in saved_games] == ["Mykolas", None]
+    assert saved_games[0]["id"] == saved_games[1]["id"]
+    assert hass.states.get("sensor.lotus_mtg_games_recorded").state == "0"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_restart(hass, fake, saved_games):
+    """Lotus resets the players first and raises gameNo in the next state."""
+    entry = MockConfigEntry(domain=DOMAIN, data={"code": "AZA98"}, unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await settle(hass)
+
+    layout = {"b": [0, 0, 0.49, 1], "a": [0.51, 0, 0.49, 1]}
+
+    async def send(p1, p2, start, **extra):
+        data = state([p1, p2], startingLife=40, seat=["a", "b"],
+                     clock={"start": start}, **extra)
+        await fake.send(
+            "put", {"path": "/", "data": {"meta": {"status": "live"}, "state": data}}
+        )
+        await settle(hass)
+
+    out = {**P2, "life": 0, "alive": False}
+    await send(P1, P2, 1_000, layout=layout)
+    await send(P1, out, 1_000, layout=layout)
+    changes = async_capture_events(hass, "lotus_mtg_life_changed")
+    new = async_capture_events(hass, "lotus_mtg_new_game")
+
+    await send(P1, P2, 9_000)  # reset, without layout
+    assert not changes
+    assert hass.states.get("sensor.lotus_mtg_player_1_name").state == "Tomas"
+    await send(P1, P2, 9_300, layout=layout, gameNo=2)
+    assert len(new) == 1
+    assert not changes
+    # the abandoned game is kept with its knockout, and only once
+    assert len(saved_games) == 1
+    assert saved_games[0]["winner"] is None
+    assert [h["kind"] for h in saved_games[0]["hits"]] == ["life"]
+    assert [p["alive"] for p in saved_games[0]["players"]] == [False, True]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_extra_game_info(hass, fake, saved_games):
+    """Partner commanders, dungeons, turn clock, high roll and team wins."""
+    fake.cards[PARTNER_ID] = "Partner Card"
+    entry = MockConfigEntry(domain=DOMAIN, data={"code": "AZA98"}, unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await settle(hass)
+    rolled = async_capture_events(hass, "lotus_mtg_high_roll")
+    won = async_capture_events(hass, "lotus_mtg_game_won")
+
+    p1 = {
+        **P1,
+        "image": JARAD_IMAGE,
+        "image2": PARTNER_IMAGE,
+        "dungeon": {"room": "Throne of the Dead Three", "done": 1},
+    }
+    p3 = {"id": "c", "nick": "Jonas", "life": 40}
+
+    async def send(**extra):
+        await fake.send(
+            "put",
+            {
+                "path": "/",
+                "data": {"meta": {"status": "live"}, "state": state([p1, P2, p3], **extra)},
+            },
+        )
+        await settle(hass)
+
+    await send()
+    commander = hass.states.get("sensor.lotus_mtg_player_1_commander")
+    assert commander.state == "Jarad, Golgari Lich Lord + Partner Card"
+    assert commander.attributes["partner_image"] == PARTNER_IMAGE
+    life = hass.states.get("sensor.lotus_mtg_player_1_life")
+    assert life.attributes["dungeon_room"] == "Throne of the Dead Three"
+    assert life.attributes["dungeons_completed"] == 1
+
+    roll = {"at": 5, "rolls": {"a": 3, "b": 18}}
+    await send(highRoll=roll)
+    assert not rolled  # still rolling
+    roll["winner"] = "b"
+    turn = {
+        "player": "b",
+        "number": 2,
+        "startedAt": 1_700_000_000_000,
+        "clock": {
+            "mode": "chess",
+            "left": {"a": 60_000, "b": 90_000},
+            "at": 1_700_000_010_000,
+        },
+    }
+    await send(highRoll=roll, turn=turn)
+    await send(highRoll=roll, turn=turn, monarch="a")
+    assert len(rolled) == 1
+    assert rolled[0].data["winner"] == "Tomas"
+    assert rolled[0].data["winner_slot"] == 2
+    assert rolled[0].data["rolls"] == [
+        {"slot": 1, "name": "Mykolas", "roll": 3},
+        {"slot": 2, "name": "Tomas", "roll": 18},
+    ]
+    status = hass.states.get("sensor.lotus_mtg_game_status")
+    assert status.attributes["high_roll"]["winner"] == "Tomas"
+    attrs = hass.states.get("sensor.lotus_mtg_turn").attributes
+    assert attrs["started_at"] == "2023-11-14T22:13:20+00:00"
+    assert attrs["clock_mode"] == "chess"
+    assert attrs["clock_paused"] is False
+    assert attrs["clock_ends_at"] == "2023-11-14T22:15:00+00:00"
+    assert attrs["clock_left"] == [
+        {"slot": 1, "name": "Mykolas", "seconds": 60},
+        {"slot": 2, "name": "Tomas", "seconds": 90},
+    ]
+
+    turn["clock"] |= {"paused": True, "at": None}
+    await send(highRoll=roll, turn=turn)
+    attrs = hass.states.get("sensor.lotus_mtg_turn").attributes
+    assert attrs["clock_paused"] is True
+    assert attrs["clock_ends_at"] is None
+
+    await send(winner="a", winners=["a", "b"])
+    assert [e.data["player_name"] for e in won] == ["Mykolas", "Tomas"]
+    winner = hass.states.get("sensor.lotus_mtg_winner")
+    assert winner.state == "Mykolas, Tomas"
+    assert [w["slot"] for w in winner.attributes["winners"]] == [1, 2]
+    assert len(saved_games) == 1
+    assert saved_games[0]["winners"] == ["Mykolas", "Tomas"]
+    assert saved_games[0]["winner_commander"] == commander.state
 
     assert await hass.config_entries.async_unload(entry.entry_id)
 

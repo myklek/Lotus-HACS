@@ -14,6 +14,9 @@ from typing import Any
 # Taps on the same player from the same source within this window count as one hit.
 MERGE_WINDOW_MS = 3000
 
+# A restarted game's clock is at most this old in the first state sent after it.
+RESET_WINDOW_MS = 5000
+
 KIND_COMMANDER = "commander"
 KIND_LIFE = "life"
 KIND_GAIN = "gain"
@@ -43,6 +46,39 @@ def _alive(player: dict[str, Any]) -> bool:
     return player.get("alive", True) is not False
 
 
+def winner_ids(game: dict[str, Any] | None) -> list[str]:
+    """Ids of everyone who won; team games list several in `winners`."""
+    winners = (game or {}).get("winners")
+    ids = winners if isinstance(winners, list) else []
+    ids = ids or [(game or {}).get("winner")]
+    return [pid for pid in ids if isinstance(pid, str) and pid]
+
+
+def _untouched(game: dict[str, Any]) -> bool:
+    return all(
+        _alive(p) and not p.get("cmd") and p.get("life") == game.get("startingLife")
+        for p in _players(game)
+    )
+
+
+def is_reset(prev: dict[str, Any] | None, game: dict[str, Any]) -> bool:
+    """True for the state Lotus sends on a restart, just before `gameNo` goes up.
+
+    The clock restarts too, which tells it apart from taps that are taken back.
+    Resuming from a pause also moves the clock's start, but not up to the present.
+    """
+    if prev is None or prev.get("gameNo") != game.get("gameNo"):
+        return False
+    start = _to_int(_dict(game.get("clock")).get("start"))
+    sent = _to_int(game.get("sentAt"))
+    return (
+        start != _to_int(_dict(prev.get("clock")).get("start"))
+        and (not sent or sent - start < RESET_WINDOW_MS)
+        and _untouched(game)
+        and (not _untouched(prev) or bool(winner_ids(prev)))
+    )
+
+
 def _iso(ms: int | None) -> str | None:
     if not ms:
         return None
@@ -62,7 +98,7 @@ class GameLog:
         )
         self.id = f"{code}-{self.game_no}-{self.started_ms}"
         # A winner that was already there is not ours to record again.
-        self.winner = game.get("winner")
+        self.winners = winner_ids(game)
         self.hits: list[dict[str, Any]] = []
         self.eliminated: dict[str, dict[str, Any]] = {}
         starting = game.get("startingLife")
@@ -74,7 +110,8 @@ class GameLog:
     def update(self, prev: dict[str, Any] | None, game: dict[str, Any]) -> None:
         """Record what changed between two states of this game."""
         at = _to_int(game.get("sentAt")) or int(time.time() * 1000)
-        turn = _dict(game.get("turn"))
+        # Lotus passes the turn in the same state when the active player dies.
+        turn = _dict((prev or {}).get("turn")) or _dict(game.get("turn"))
         before = {p.get("id"): p for p in _players(prev)}
         for player in _players(game):
             pid = player.get("id")
@@ -153,14 +190,22 @@ class GameLog:
             return names.get(pid, pid) if pid else None
 
         clock = _dict(game.get("clock"))
-        ended_ms = (
-            _to_int(clock.get("pausedAt"))
-            or _to_int(game.get("sentAt"))
-            or int(time.time() * 1000)
+        ended_ms = _to_int(game.get("sentAt")) or int(time.time() * 1000)
+        # Lotus moves the clock's start forward by the length of every pause.
+        clock_start = _to_int(clock.get("start")) or self.started_ms
+        clock_end = _to_int(clock.get("pausedAt")) or ended_ms
+        winning = winner_ids(game)
+        winners = [p for pid in winning for p in players if p.id == pid]
+        winner = winners[0] if winners else None
+        order = sorted(
+            (pid for pid in self.eliminated if pid not in winning),
+            key=lambda pid: self.eliminated[pid]["at"],
         )
-        winner_id = game.get("winner")
-        winner = next((p for p in players if p.id == winner_id), None)
-        order = sorted(self.eliminated, key=lambda pid: self.eliminated[pid]["at"])
+        # Players who were out before we joined hold the last places, order unknown.
+        contested = len(players) - sum(
+            not p.alive and p.id not in self.eliminated and p.id not in winning
+            for p in players
+        )
 
         hits = []
         totals: dict[tuple[str | None, str, str], int] = {}
@@ -190,10 +235,12 @@ class GameLog:
             "game_no": self.game_no,
             "started": _iso(self.started_ms),
             "ended": _iso(ended_ms),
-            "duration_s": max(0, (ended_ms - self.started_ms) // 1000),
+            "duration_s": max(0, (clock_end - clock_start) // 1000),
             "turns": _dict(game.get("turn")).get("number"),
             "partial": self.partial,
             "winner": winner.name if winner else None,
+            "winners": [p.name for p in winners],
+            "winner_slots": [p.slot for p in winners],
             "winner_slot": winner.slot if winner else None,
             "winner_commander": winner.commander if winner else None,
             "winner_text": game.get("winnerText") if winner else None,
@@ -206,9 +253,13 @@ class GameLog:
                     "life": p.life,
                     "alive": p.alive,
                     "place": (
-                        len(players) - order.index(p.id)
-                        if p.id in self.eliminated
-                        else (1 if p.id == winner_id else None)
+                        1
+                        if p.id in winning
+                        else (
+                            contested - order.index(p.id)
+                            if p.id in self.eliminated
+                            else None
+                        )
                     ),
                     "eliminated_at": _iso(self.eliminated.get(p.id, {}).get("at")),
                     "eliminated_by": name(self.eliminated.get(p.id, {}).get("by")),
@@ -266,8 +317,10 @@ def summarize(games: list[dict[str, Any]]) -> dict[str, Any]:
     players: dict[str, dict[str, Any]] = {}
     commanders: dict[tuple[str, str], dict[str, Any]] = {}
     for game in finished:
+        # By slot, as names need not be unique. Before 0.3.0 only `winner_slot` was saved.
+        winner_slots = game.get("winner_slots") or [game.get("winner_slot")]
         for p in game.get("players") or []:
-            won = int(p.get("name") == game["winner"])
+            won = int(p.get("slot") in winner_slots)
             row = players.setdefault(
                 p.get("name"), {"player": p.get("name"), "games": 0, "wins": 0}
             )

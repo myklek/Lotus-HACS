@@ -37,6 +37,7 @@ EVENT_GAME_WON = f"{DOMAIN}_game_won"
 EVENT_GAME_RECORDED = f"{DOMAIN}_game_recorded"
 EVENT_TURN_CHANGED = f"{DOMAIN}_turn_changed"
 EVENT_NEW_GAME = f"{DOMAIN}_new_game"
+EVENT_HIGH_ROLL = f"{DOMAIN}_high_roll"
 
 SERVICE_SET_GAME_CODE = "set_game_code"
 

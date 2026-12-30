@@ -23,10 +23,10 @@ Game:
 
 | Entity | |
 |---|---|
-| `sensor.lotus_mtg_game_status` | `idle`, `connecting`, `live`, `ended`, `not_found`, `disconnected`; attributes hold every player |
-| `sensor.lotus_mtg_turn` | Turn number |
+| `sensor.lotus_mtg_game_status` | `idle`, `connecting`, `live`, `ended`, `not_found`, `disconnected`; attributes hold every player and, while Lotus shows it (a few seconds), the `high_roll` |
+| `sensor.lotus_mtg_turn` | Turn number; attributes: `started_at` (empty if Lotus does not send it) and, with a Lotus turn or chess clock on, `clock_mode`, `clock_paused`, `clock_ends_at`, `clock_left` (`slot`, `name`, `seconds` at the last update) |
 | `sensor.lotus_mtg_active_player` | Whose turn it is (attributes include their `rgb_color`) |
-| `sensor.lotus_mtg_winner` | Winner's name; attributes: `slot`, `commander`, `image`, `game_no`, `winner_text` |
+| `sensor.lotus_mtg_winner` | Winner's name, comma-separated when a team wins; attributes: `slot`, `commander`, `image` (first winner), `winners`, `game_no`, `winner_text` |
 | `sensor.lotus_mtg_players_alive` | Count |
 | `binary_sensor.lotus_mtg_host_online` | Off when the host phone is asleep/offline (>90 s without updates) |
 | `binary_sensor.lotus_mtg_connected` | Stream connection (diagnostic) |
@@ -35,7 +35,7 @@ Per seat `N` (Player 1 = top-left seat, entities stay the same across games; unu
 
 | Entity | |
 |---|---|
-| `sensor.lotus_mtg_player_N_life` | Life; attributes: name, color, `rgb_color`, poison, commander damage, counters, monarch, initiative |
+| `sensor.lotus_mtg_player_N_life` | Life; attributes: name, color, `rgb_color`, poison, commander damage, counters, monarch, initiative, `dungeon_room`, `dungeons_completed` |
 | `sensor.lotus_mtg_player_N_name` | Nickname |
 | `sensor.lotus_mtg_player_N_commander` | Commander name, see below |
 | `sensor.lotus_mtg_player_N_poison` | Poison counters |
@@ -45,7 +45,7 @@ Per seat `N` (Player 1 = top-left seat, entities stay the same across games; unu
 
 Seats start at 4 and grow automatically when a bigger game is seen (up to 8).
 
-Lotus does not send commander names, only the card art a player picked as their background. The integration looks that card up on [Scryfall](https://scryfall.com) to get the name, so a commander is only known for players who set their commander as background in Lotus.
+Lotus does not send commander names, only the card art a player picked as their background. The integration looks that card up on [Scryfall](https://scryfall.com) to get the name, so a commander is only known for players who set their commander as background in Lotus. With a partner background too, both names are shown as `A + B`.
 
 ## Events
 
@@ -54,18 +54,20 @@ Lotus does not send commander names, only the card art a player picked as their 
 | `lotus_mtg_life_changed` | `slot`, `player_name`, `old_life`, `new_life`, `delta` |
 | `lotus_mtg_turn_changed` | `turn`, `slot`, `player_name` |
 | `lotus_mtg_player_eliminated` | `slot`, `player_name` |
-| `lotus_mtg_game_won` | `slot`, `player_name`, `commander`, `image`, `game_no`, `winner_text` |
+| `lotus_mtg_game_won` | `slot`, `player_name`, `commander`, `image`, `game_no`, `winner_text`; fired once per winner when a team wins |
 | `lotus_mtg_new_game` | `game_no` |
+| `lotus_mtg_high_roll` | `rolls` (list of `slot`, `name`, `roll`), `winner`, `winner_slot` |
 | `lotus_mtg_game_recorded` | The saved game without its `hits` list, see below |
 
 ## Game history
 
-Every game that ends with a winner is appended as one JSON line to `lotus_mtg_games.jsonl` in the Home Assistant config directory. A game that is dropped after someone was knocked out is saved too, with `winner` empty.
+Every game that ends with a winner is appended as one JSON line to `lotus_mtg_games.jsonl` in the Home Assistant config directory. A game that is dropped after someone was knocked out is saved too, with `winner` empty, and so is a game whose win was taken back.
 
 | Field | |
 |---|---|
-| `id`, `code`, `game_no`, `started`, `ended`, `duration_s`, `turns` | Which game and how long it took |
-| `winner`, `winner_slot`, `winner_commander`, `winner_text` | Who won and with what |
+| `id`, `code`, `game_no`, `started`, `ended`, `duration_s`, `turns` | Which game and how long it took; `duration_s` leaves out pauses |
+| `winner`, `winner_slot`, `winner_commander`, `winner_text` | Who won and with what (first winner of a team) |
+| `winners`, `winner_slots` | Everyone who won |
 | `players` | Per player: `name`, `commander`, final `life`, `place` (1 = winner), `eliminated_at`, `eliminated_by`, `commander_damage_taken`, `poison` |
 | `damage` | Totals per `from` / `to` / `kind` |
 | `hits` | Every hit in order: `at`, `turn`, `from`, `to`, `kind`, `amount` |

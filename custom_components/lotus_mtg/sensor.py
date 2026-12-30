@@ -67,6 +67,7 @@ def _game_attrs(d: LotusData) -> dict[str, Any]:
         "players_alive": sum(1 for p in d.players if p.alive),
         "clock_started": clock.get("start"),
         "clock_paused": bool(clock.get("pausedAt")),
+        "high_roll": d.high_roll,
         "last_recap": (
             f"https://lifecounter.app/recap/{meta['lastRecapId']}"
             if meta.get("lastRecapId")
@@ -100,6 +101,7 @@ GAME_SENSORS: tuple[GameSensorDescription, ...] = (
         translation_key="turn",
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda d: (d.turn or {}).get("number"),
+        attrs_fn=lambda d: d.turn_clock if d.turn else {},
     ),
     GameSensorDescription(
         key="active_player",
@@ -114,16 +116,20 @@ GAME_SENSORS: tuple[GameSensorDescription, ...] = (
     GameSensorDescription(
         key="winner",
         translation_key="winner",
-        value_fn=lambda d: d.winner.name if d.winner else None,
+        value_fn=lambda d: ", ".join(p.name for p in d.winners) or None,
         attrs_fn=lambda d: (
             {
-                "slot": d.winner.slot,
-                "commander": d.winner.commander,
-                "image": d.winner.image,
+                "slot": d.winners[0].slot,
+                "commander": d.winners[0].commander,
+                "image": d.winners[0].image,
+                "winners": [
+                    {"slot": p.slot, "name": p.name, "commander": p.commander}
+                    for p in d.winners
+                ],
                 "game_no": (d.game or {}).get("gameNo"),
                 "winner_text": (d.game or {}).get("winnerText"),
             }
-            if d.winner
+            if d.winners
             else {}
         ),
     ),
@@ -299,5 +305,9 @@ class LotusPlayerSensor(LotusPlayerEntity, SensorEntity):
         if self.entity_description.key == "commander_damage":
             return {"player_name": player.name, "from": player.commander_damage}
         if self.entity_description.key == "commander":
-            return {"player_name": player.name, "image": player.image}
+            return {
+                "player_name": player.name,
+                "image": player.image,
+                "partner_image": player.partner_image,
+            }
         return {"player_name": player.name}
